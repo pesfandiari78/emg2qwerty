@@ -22,6 +22,7 @@ from emg2qwerty.charset import charset
 from emg2qwerty.data import LabelData, WindowedEMGDataset
 from emg2qwerty.metrics import CharacterErrorRates
 from emg2qwerty.modules import (
+    CNNEncoder,
     MultiBandRotationInvariantMLP,
     SpectrogramNorm,
     TDSConvEncoder,
@@ -268,4 +269,90 @@ class TDSConvCTCModule(pl.LightningModule):
             self.parameters(),
             optimizer_config=self.hparams.optimizer,
             lr_scheduler_config=self.hparams.lr_scheduler,
+        )
+
+
+class CNNCTCModule(TDSConvCTCModule):
+    """Part (a): same pipeline as the TDS baseline (SpectrogramNorm ->
+    rotation-invariant MLP per band -> encoder -> Linear -> LogSoftmax, trained
+    with CTC), but the TDS encoder is replaced with a dilated residual 1D CNN
+    (`CNNEncoder`). Training/validation/test steps, CTC loss, decoding, metrics
+    and optimizer setup are all inherited unchanged from `TDSConvCTCModule`.
+
+    The CNN uses "same" padding (no striding), so the output length equals the
+    input length and the inherited CTC length computation stays correct.
+    """
+
+    def __init__(
+        self,
+        in_features: int,
+        mlp_features: Sequence[int],
+        hidden_channels: int,
+        kernel_size: int,
+        dilations: Sequence[int],
+        dropout: float,
+        optimizer: DictConfig,
+        lr_scheduler: DictConfig,
+        decoder: DictConfig,
+    ) -> None:
+        # Skip TDSConvCTCModule.__init__ (it builds the TDS model) and
+        # initialize the LightningModule directly.
+        pl.LightningModule.__init__(self)
+        # Pass hyperparameters explicitly: Lightning's automatic argument
+        # detection doesn't work when the parent __init__ is bypassed.
+        self.save_hyperparameters(
+            {
+                "in_features": in_features,
+                "mlp_features": mlp_features,
+                "hidden_channels": hidden_channels,
+                "kernel_size": kernel_size,
+                "dilations": dilations,
+                "dropout": dropout,
+                "optimizer": optimizer,
+                "lr_scheduler": lr_scheduler,
+                "decoder": decoder,
+            }
+        )
+
+        num_features = self.NUM_BANDS * mlp_features[-1]
+        encoder = CNNEncoder(
+            num_features=num_features,
+            hidden_channels=hidden_channels,
+            kernel_size=kernel_size,
+            dilations=dilations,
+            dropout=dropout,
+        )
+
+        # inputs: (T, N, bands=2, electrode_channels=16, freq)
+        self.model = nn.Sequential(
+            # (T, N, bands=2, C=16, freq)
+            SpectrogramNorm(channels=self.NUM_BANDS * self.ELECTRODE_CHANNELS),
+            # (T, N, bands=2, mlp_features[-1])
+            MultiBandRotationInvariantMLP(
+                in_features=in_features,
+                mlp_features=mlp_features,
+                num_bands=self.NUM_BANDS,
+            ),
+            # (T, N, num_features)
+            nn.Flatten(start_dim=2),
+            # (T, N, hidden_channels)
+            encoder,
+            # (T, N, num_classes)
+            nn.Linear(encoder.out_features, charset().num_classes),
+            nn.LogSoftmax(dim=-1),
+        )
+
+        # Criterion
+        self.ctc_loss = nn.CTCLoss(blank=charset().null_class)
+
+        # Decoder
+        self.decoder = instantiate(decoder)
+
+        # Metrics
+        metrics = MetricCollection([CharacterErrorRates()])
+        self.metrics = nn.ModuleDict(
+            {
+                f"{phase}_metrics": metrics.clone(prefix=f"{phase}/")
+                for phase in ["train", "val", "test"]
+            }
         )

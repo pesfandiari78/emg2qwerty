@@ -278,3 +278,90 @@ class TDSConvEncoder(nn.Module):
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
         return self.tds_conv_blocks(inputs)  # (T, N, num_features)
+
+
+# ---------------------------------------------------------------------------
+# Part (a): plain temporal CNN encoder (residual, dilated 1D convolutions)
+# ---------------------------------------------------------------------------
+
+
+class TemporalResBlock(nn.Module):
+    """Residual block of two dilated 1D convolutions over time.
+
+    Conv1d -> BatchNorm -> GELU -> Dropout -> Conv1d -> BatchNorm, then a skip
+    connection, GELU and Dropout. "Same" padding keeps the sequence length
+    unchanged, so the CTC length bookkeeping in the LightningModule still holds.
+
+    Input and output shape: (N, channels, T).
+    """
+
+    def __init__(
+        self, channels: int, kernel_size: int, dilation: int, dropout: float
+    ) -> None:
+        super().__init__()
+        assert kernel_size % 2 == 1, "kernel_size must be odd for 'same' padding"
+        padding = (kernel_size - 1) // 2 * dilation
+
+        self.net = nn.Sequential(
+            nn.Conv1d(channels, channels, kernel_size, padding=padding, dilation=dilation),
+            nn.BatchNorm1d(channels),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Conv1d(channels, channels, kernel_size, padding=padding, dilation=dilation),
+            nn.BatchNorm1d(channels),
+        )
+        self.act = nn.GELU()
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.dropout(self.act(x + self.net(x)))  # (N, C, T)
+
+
+class CNNEncoder(nn.Module):
+    """Temporal CNN encoder: a 1x1 input projection followed by a stack of
+    dilated residual blocks. Dilations that grow (1, 2, 4, 8, ...) give a wide
+    temporal receptive field with few layers.
+
+    Receptive field (in spectrogram frames) = 1 + sum over blocks of
+    2 * (kernel_size - 1) * dilation. With kernel_size=5 and dilations
+    (1, 2, 4, 8) x 2 that is 241 frames, i.e. ~1.9 s at 125 Hz.
+
+    Args:
+        num_features (int): Input feature size for inputs of shape (T, N, num_features).
+        hidden_channels (int): Channels used inside the CNN (also the output size).
+        kernel_size (int): Temporal kernel size (odd).
+        dilations (list): One dilation per residual block.
+        dropout (float): Dropout probability.
+
+    Returns a tensor of shape (T, N, hidden_channels).
+    """
+
+    def __init__(
+        self,
+        num_features: int,
+        hidden_channels: int = 256,
+        kernel_size: int = 5,
+        dilations: Sequence[int] = (1, 2, 4, 8, 1, 2, 4, 8),
+        dropout: float = 0.2,
+    ) -> None:
+        super().__init__()
+        assert len(dilations) > 0
+        self.out_features = hidden_channels
+
+        self.input_proj = nn.Sequential(
+            nn.Conv1d(num_features, hidden_channels, kernel_size=1),
+            nn.BatchNorm1d(hidden_channels),
+            nn.GELU(),
+        )
+        self.blocks = nn.Sequential(
+            *[
+                TemporalResBlock(hidden_channels, kernel_size, d, dropout)
+                for d in dilations
+            ]
+        )
+
+    def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+        x = inputs.permute(1, 2, 0)  # (T, N, C) -> (N, C, T)
+        x = self.input_proj(x)
+        x = self.blocks(x)
+        return x.permute(2, 0, 1)  # (N, C, T) -> (T, N, C)
