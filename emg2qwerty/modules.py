@@ -365,3 +365,61 @@ class CNNEncoder(nn.Module):
         x = self.input_proj(x)
         x = self.blocks(x)
         return x.permute(2, 0, 1)  # (N, C, T) -> (T, N, C)
+
+
+# ---------------------------------------------------------------------------
+# Part (a): recurrent encoder (bidirectional LSTM)
+# ---------------------------------------------------------------------------
+
+
+class LSTMEncoder(nn.Module):
+    """Stacked (optionally bidirectional) LSTM encoder over time.
+
+    Uses `pack_padded_sequence` when sequence lengths are given, so zero
+    padding added by the collate function doesn't leak into the hidden state
+    (this matters for the backward direction of a bidirectional LSTM).
+
+    Args:
+        num_features (int): Input feature size for inputs of shape (T, N, num_features).
+        hidden_size (int): LSTM hidden size per direction.
+        num_layers (int): Number of stacked LSTM layers.
+        bidirectional (bool): Whether to use a bidirectional LSTM.
+        dropout (float): Dropout between LSTM layers and on the output.
+
+    Returns a tensor of shape (T, N, hidden_size * num_directions).
+    """
+
+    def __init__(
+        self,
+        num_features: int,
+        hidden_size: int = 256,
+        num_layers: int = 3,
+        bidirectional: bool = True,
+        dropout: float = 0.2,
+    ) -> None:
+        super().__init__()
+        self.out_features = hidden_size * (2 if bidirectional else 1)
+
+        self.lstm = nn.LSTM(
+            input_size=num_features,
+            hidden_size=hidden_size,
+            num_layers=num_layers,
+            bidirectional=bidirectional,
+            dropout=dropout if num_layers > 1 else 0.0,
+        )  # time-first: (T, N, C)
+        self.dropout = nn.Dropout(dropout)
+        self.layer_norm = nn.LayerNorm(self.out_features)
+
+    def forward(
+        self, inputs: torch.Tensor, lengths: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        T = inputs.shape[0]
+        if lengths is not None:
+            packed = nn.utils.rnn.pack_padded_sequence(
+                inputs, lengths.cpu().long(), enforce_sorted=False
+            )
+            out, _ = self.lstm(packed)
+            out, _ = nn.utils.rnn.pad_packed_sequence(out, total_length=T)
+        else:
+            out, _ = self.lstm(inputs)
+        return self.layer_norm(self.dropout(out))  # (T, N, out_features)

@@ -23,6 +23,7 @@ from emg2qwerty.data import LabelData, WindowedEMGDataset
 from emg2qwerty.metrics import CharacterErrorRates
 from emg2qwerty.modules import (
     CNNEncoder,
+    LSTMEncoder,
     MultiBandRotationInvariantMLP,
     SpectrogramNorm,
     TDSConvEncoder,
@@ -356,3 +357,115 @@ class CNNCTCModule(TDSConvCTCModule):
                 for phase in ["train", "val", "test"]
             }
         )
+
+
+class LSTMCTCModule(TDSConvCTCModule):
+    """Part (a): recurrent model. Same front end as the TDS baseline
+    (SpectrogramNorm -> rotation-invariant MLP per band), followed by a stacked
+    bidirectional LSTM, then Linear -> LogSoftmax, trained with CTC. Training,
+    validation, test steps, CTC loss, decoding, metrics and optimizer setup are
+    inherited from `TDSConvCTCModule`.
+
+    The LSTM doesn't change the sequence length, so the inherited CTC length
+    computation stays correct.
+    """
+
+    def __init__(
+        self,
+        in_features: int,
+        mlp_features: Sequence[int],
+        hidden_size: int,
+        num_layers: int,
+        bidirectional: bool,
+        dropout: float,
+        optimizer: DictConfig,
+        lr_scheduler: DictConfig,
+        decoder: DictConfig,
+    ) -> None:
+        # Skip TDSConvCTCModule.__init__ (it builds the TDS model) and
+        # initialize the LightningModule directly.
+        pl.LightningModule.__init__(self)
+        # Pass hyperparameters explicitly: Lightning's automatic argument
+        # detection doesn't work when the parent __init__ is bypassed.
+        self.save_hyperparameters(
+            {
+                "in_features": in_features,
+                "mlp_features": mlp_features,
+                "hidden_size": hidden_size,
+                "num_layers": num_layers,
+                "bidirectional": bidirectional,
+                "dropout": dropout,
+                "optimizer": optimizer,
+                "lr_scheduler": lr_scheduler,
+                "decoder": decoder,
+            }
+        )
+
+        num_features = self.NUM_BANDS * mlp_features[-1]
+
+        # inputs: (T, N, bands=2, electrode_channels=16, freq)
+        self.frontend = nn.Sequential(
+            # (T, N, bands=2, C=16, freq)
+            SpectrogramNorm(channels=self.NUM_BANDS * self.ELECTRODE_CHANNELS),
+            # (T, N, bands=2, mlp_features[-1])
+            MultiBandRotationInvariantMLP(
+                in_features=in_features,
+                mlp_features=mlp_features,
+                num_bands=self.NUM_BANDS,
+            ),
+            # (T, N, num_features)
+            nn.Flatten(start_dim=2),
+        )
+        # (T, N, hidden_size * num_directions)
+        self.encoder = LSTMEncoder(
+            num_features=num_features,
+            hidden_size=hidden_size,
+            num_layers=num_layers,
+            bidirectional=bidirectional,
+            dropout=dropout,
+        )
+        # (T, N, num_classes)
+        self.head = nn.Sequential(
+            nn.Linear(self.encoder.out_features, charset().num_classes),
+            nn.LogSoftmax(dim=-1),
+        )
+
+        self._current_input_lengths: torch.Tensor | None = None
+
+        # Criterion
+        self.ctc_loss = nn.CTCLoss(blank=charset().null_class)
+
+        # Decoder
+        self.decoder = instantiate(decoder)
+
+        # Metrics
+        metrics = MetricCollection([CharacterErrorRates()])
+        self.metrics = nn.ModuleDict(
+            {
+                f"{phase}_metrics": metrics.clone(prefix=f"{phase}/")
+                for phase in ["train", "val", "test"]
+            }
+        )
+
+    def forward(
+        self, inputs: torch.Tensor, input_lengths: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        if input_lengths is None:
+            # Set by _step below for the current batch (None at plain inference,
+            # in which case the LSTM runs without packing).
+            input_lengths = self._current_input_lengths
+        x = self.frontend(inputs)
+        x = self.encoder(x, input_lengths)
+        return self.head(x)
+
+    def _step(
+        self, phase: str, batch: dict[str, torch.Tensor], *args, **kwargs
+    ) -> torch.Tensor:
+        # The inherited _step calls self.forward(inputs) without lengths, so
+        # store this batch's lengths for forward() to use. This lets the LSTM
+        # pack sequences and ignore the zero padding added by collate.
+        self._current_input_lengths = batch["input_lengths"]
+        try:
+            return super()._step(phase, batch, *args, **kwargs)
+        finally:
+            self._current_input_lengths = None
